@@ -1,18 +1,21 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+
 	"sync"
 	"time"
-	"weather-report/cmd/internal/client/http/geocoding"
-	"weather-report/cmd/internal/client/http/geocoding/open_meteo"
+	"weather-report/internal/client/http/geocoding"
+	"weather-report/internal/client/http/geocoding/open_meteo"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-co-op/gocron/v2"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -20,39 +23,45 @@ const (
 	city     = "moscow"
 )
 
-type reading struct {
-	Timestamp   time.Time
-	Temperature float64
-}
-
-type stroge struct {
-	data map[string][]reading
-	mu   sync.RWMutex
+type Reading struct {
+	Name        string    `db:"name"`
+	Timestamp   time.Time `db:"timestamp"`
+	Temperature float64   `db:"temperature"`
 }
 
 func main() {
 	r := chi.NewRouter()
 	r.Use(middleware.Logger)
-
-	storage := &stroge{
-		data: make(map[string][]reading),
+	ctx := context.Background()
+	conn, err := pgx.Connect(ctx, "postgresql://zettar44:parol@localhost:5432/weather_report")
+	if err != nil {
+		panic(err)
 	}
+	defer conn.Close(ctx)
 
 	r.Get("/{city}", func(w http.ResponseWriter, r *http.Request) {
 		cityName := chi.URLParam(r, "city")
 		fmt.Printf("requested city:%s/n", cityName)
 
-		storage.mu.RLock()
-		defer storage.mu.RUnlock()
+		var reading Reading
 
-		reading, ok := storage.data[cityName]
-		if !ok {
-			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte("not found"))
+		conn.QueryRow(ctx,
+			"select name, timestamp, temperature from reading where name = $1 order by timestamp desc limit 1", city,
+		).Scan(&reading.Name, &reading.Timestamp, &reading.Temperature)
+		if err != nil {
+			log.Println(err)
+			w.WriteHeader(http.StatusInternalServerError)
+			w.Write([]byte("internal error"))
 			return
 		}
 
-		raw, err := json.Marshal(reading)
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(reading); err != nil {
+			log.Println(err)
+		}
+
+		var raw []byte
+		raw, err = json.Marshal(reading)
 		if err != nil {
 
 			log.Println(err)
@@ -83,7 +92,7 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	jobs, err := ititJobs(s, storage)
+	jobs, err := ititJobs(ctx, s, conn)
 	if err != nil {
 		panic(err)
 	}
@@ -96,7 +105,7 @@ func main() {
 
 }
 
-func ititJobs(scheduler gocron.Scheduler, storage *stroge) ([]gocron.Job, error) {
+func ititJobs(ctx context.Context, scheduler gocron.Scheduler, storage *pgx.Conn) ([]gocron.Job, error) {
 
 	httpClient := &http.Client{
 		Timeout: 10 * time.Second,
@@ -122,18 +131,18 @@ func ititJobs(scheduler gocron.Scheduler, storage *stroge) ([]gocron.Job, error)
 					log.Println(err)
 					return
 				}
-				storage.mu.Lock()
-				defer storage.mu.Unlock()
 
 				timestamp, err := time.Parse("2006-01-02T15:04", openMeteoRes.Current.Time)
 				if err != nil {
 					log.Println(err)
 					return
 				}
-				storage.data[city] = append(storage.data[city], reading{
-					Timestamp:   timestamp,
-					Temperature: openMeteoRes.Current.Temperature2m,
-				})
+
+				_, err = storage.Exec(ctx, "insert into reading (name, timestamp, temperature) values ($1, $2, $3)", city, timestamp, openMeteoRes.Current.Temperature2m)
+				if err != nil {
+					log.Println(err)
+					return
+				}
 
 				fmt.Printf("%v updated data for city:%s, temperature:%f, timestamp:%s\n", city, city, openMeteoRes.Current.Temperature2m, timestamp.String())
 			},

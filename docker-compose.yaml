@@ -1,0 +1,14 @@
+services:
+ pg:
+  image: postgres:18
+  restart: always
+  environment:
+    POSTGRES_USER: "zettar44"
+    POSTGRES_PASSWORD: "parol"
+    POSTGRES_DB: "weather_report"
+  ports:
+      - "5432:5432"
+  volumes:
+      - test_volume:/var/lib/postgresql/data
+  volumes:
+      test_volume: {}
